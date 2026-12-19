@@ -110,13 +110,25 @@ management:
   metrics:
     tags:
       application: ${spring.application.name}
+    distribution:
+      percentiles-histogram:
+        "[http.server.requests]": true
+      percentiles:
+        "[http.server.requests]": 0.5,0.9,0.95,0.99
+      slo:
+        "[http.server.requests]": 100ms,300ms,1s
   tracing:
     sampling:
       probability: ${OTEL_TRACES_SAMPLER_PROBABILITY:1.0}
-  otlp:
+  opentelemetry:
     tracing:
-      endpoint: ${OTEL_EXPORTER_OTLP_ENDPOINT:http://localhost:4318/v1/traces}
+      export:
+        otlp:
+          endpoint: ${OTEL_EXPORTER_OTLP_TRACES_ENDPOINT:http://localhost:4318/v1/traces}
 
 logging:
+  structured:
+    format:
+      console: logstash
   level:
     "[com.aionn]": ${LOG_LEVEL:INFO}
