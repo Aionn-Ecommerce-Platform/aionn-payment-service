@@ -120,10 +120,15 @@ management:
   tracing:
     sampling:
       probability: ${OTEL_TRACES_SAMPLER_PROBABILITY:1.0}
-  otlp:
+  opentelemetry:
     tracing:
-      endpoint: ${OTEL_EXPORTER_OTLP_ENDPOINT:http://localhost:4318}
+      export:
+        otlp:
+          endpoint: ${OTEL_EXPORTER_OTLP_TRACES_ENDPOINT:http://localhost:4318/v1/traces}
 
 logging:
+  structured:
+    format:
+      console: logstash
   level:
     "[com.aionn]": ${LOG_LEVEL:INFO}
