@@ -26,12 +26,12 @@ dependencyManagement {
 }
 
 dependencies {
-    implementation 'com.aionn.platform:shared-kernel:0.1.4'
-    implementation 'com.aionn.platform:shared-web:0.1.4'
-    implementation 'com.aionn.platform:shared-security-web:0.1.4'
-    implementation 'com.aionn.platform:shared-cache:0.1.4'
-    implementation 'com.aionn.platform:shared-messaging:0.1.4'
-    implementation 'com.aionn.platform:shared-observability:0.1.4'
+    implementation 'com.aionn.platform:shared-kernel:0.1.5'
+    implementation 'com.aionn.platform:shared-web:0.1.5'
+    implementation 'com.aionn.platform:shared-security-web:0.1.5'
+    implementation 'com.aionn.platform:shared-cache:0.1.5'
+    implementation 'com.aionn.platform:shared-messaging:0.1.5'
+    implementation 'com.aionn.platform:shared-observability:0.1.5'
 
     implementation 'org.springframework.cloud:spring-cloud-starter-netflix-eureka-client'
     implementation 'org.springframework.boot:spring-boot-starter-actuator'
