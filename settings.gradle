@@ -5,16 +5,22 @@ pluginManagement {
     }
 }
 
+def gprUser = System.getenv('GITHUB_ACTOR') ?: settings.providers.gradleProperty('gpr.user').orNull
+def gprKey = System.getenv('GITHUB_TOKEN') ?: settings.providers.gradleProperty('gpr.key').orNull
+
 dependencyResolutionManagement {
     repositoriesMode.set(RepositoriesMode.FAIL_ON_PROJECT_REPOS)
     repositories {
+        mavenLocal()
         mavenCentral()
         maven {
             name = 'GitHubPackages'
             url = uri('https://maven.pkg.github.com/aionn-ecommerce-platform/aionn-platform-shared')
-            credentials {
-                username = System.getenv('GITHUB_ACTOR') ?: findProperty('gpr.user')
-                password = System.getenv('GITHUB_TOKEN') ?: findProperty('gpr.key')
+            if (gprUser && gprKey) {
+                credentials {
+                    username = gprUser
+                    password = gprKey
+                }
             }
         }
     }
