@@ -97,8 +97,15 @@ jacoco {
     toolVersion = '0.8.13'
 }
 
+// MapStruct generates *MapperImpl classes at compile time; they are not hand-written code and
+// are excluded from the coverage measurement (same idea as excluding generated sources).
+def jacocoExcludes = ['**/*MapperImpl*']
+
 tasks.named('jacocoTestReport') {
     dependsOn test
+    classDirectories.setFrom(files(classDirectories.files.collect {
+        fileTree(dir: it, exclude: jacocoExcludes)
+    }))
     reports {
         xml.required = true
         html.required = true
@@ -107,12 +114,15 @@ tasks.named('jacocoTestReport') {
 
 tasks.named('jacocoTestCoverageVerification') {
     dependsOn test
+    classDirectories.setFrom(files(classDirectories.files.collect {
+        fileTree(dir: it, exclude: jacocoExcludes)
+    }))
     violationRules {
         rule {
             limit {
                 counter = 'LINE'
                 value = 'COVEREDRATIO'
-                minimum = 0.55
+                minimum = 0.70
             }
         }
     }
