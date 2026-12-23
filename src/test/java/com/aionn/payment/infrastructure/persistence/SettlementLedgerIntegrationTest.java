@@ -14,9 +14,12 @@ import org.springframework.boot.persistence.autoconfigure.EntityScan;
 import org.springframework.boot.test.context.TestConfiguration;
 import org.springframework.context.annotation.Bean;
 import org.springframework.context.annotation.Import;
+import org.springframework.dao.DataAccessException;
 import org.springframework.jdbc.core.JdbcTemplate;
 import org.springframework.test.context.DynamicPropertyRegistry;
 import org.springframework.test.context.DynamicPropertySource;
+import org.springframework.transaction.annotation.Propagation;
+import org.springframework.transaction.annotation.Transactional;
 import org.testcontainers.containers.PostgreSQLContainer;
 import org.testcontainers.junit.jupiter.Container;
 import org.testcontainers.junit.jupiter.Testcontainers;
@@ -28,6 +31,7 @@ import java.time.ZoneOffset;
 import java.util.Optional;
 
 import static org.assertj.core.api.Assertions.assertThat;
+import static org.assertj.core.api.Assertions.assertThatThrownBy;
 import static org.mockito.Mockito.mock;
 import static org.mockito.Mockito.when;
 
@@ -94,10 +98,17 @@ class SettlementLedgerIntegrationTest {
     @Autowired
     private OrderQueryPort orderQueryPort;
 
+    private void assertStatementRejected(String sql) {
+        assertThatThrownBy(() -> jdbcTemplate.update(sql))
+                .isInstanceOf(DataAccessException.class)
+                .hasMessageContaining("append-only");
+    }
+
     @BeforeEach
     void clean() {
-        jdbcTemplate.update("DELETE FROM settlement_ledger");
-        jdbcTemplate.update("DELETE FROM merchant_balances");
+        // Ledger rows are immutable (BEFORE UPDATE/DELETE triggers); TRUNCATE resets the test
+        // database between test cases without firing row-level triggers.
+        jdbcTemplate.execute("TRUNCATE TABLE transaction_ledgers, settlement_ledger, merchant_balances");
     }
 
     private void order(String orderId, String paymentMethodId) {
@@ -166,6 +177,37 @@ class SettlementLedgerIntegrationTest {
         assertThat(afterRemittance.getAvailable()).isEqualByComparingTo("90.00");
         assertBalanceMatchesLedger(afterRemittance);
         assertThat(balanceAdapter.findReconciliationMismatches()).isEmpty();
+    }
+
+    @Test
+    @Transactional(propagation = Propagation.NOT_SUPPORTED)
+    void ledgerRowsAreAppendOnlyAtDatabaseLevel() {
+        jdbcTemplate.update("""
+                INSERT INTO transaction_ledgers (ledger_id, payment_id, amount, currency, type, gateway)
+                VALUES ('ledger-1', 'pay-1', 10.00, 'VND', 'CREDIT', 'VNPAY')
+                """);
+        assertStatementRejected("UPDATE transaction_ledgers SET amount = 1.00 WHERE ledger_id = 'ledger-1'");
+        assertStatementRejected("DELETE FROM transaction_ledgers WHERE ledger_id = 'ledger-1'");
+        assertThat(jdbcTemplate.queryForObject(
+                "SELECT amount FROM transaction_ledgers WHERE ledger_id = 'ledger-1'", BigDecimal.class))
+                .isEqualByComparingTo("10.00");
+
+        jdbcTemplate.update("""
+                INSERT INTO settlement_ledger (entry_id, merchant_id, kind, gross, net, currency)
+                VALUES ('entry-1', 'merch-1', 'SALE', 100.00, 90.00, 'VND')
+                """);
+        jdbcTemplate.update("""
+                INSERT INTO settlement_ledger (entry_id, merchant_id, kind, gross, net, currency)
+                VALUES ('entry-2', 'merch-1', 'REVERSAL', -100.00, -90.00, 'VND')
+                """);
+        assertStatementRejected("UPDATE settlement_ledger SET net = 0.00 WHERE entry_id = 'entry-1'");
+        assertStatementRejected("DELETE FROM settlement_ledger WHERE entry_id = 'entry-1'");
+        assertThat(jdbcTemplate.queryForObject(
+                "SELECT COUNT(*) FROM settlement_ledger WHERE merchant_id = 'merch-1'", Integer.class))
+                .isEqualTo(2);
+        assertThat(jdbcTemplate.queryForObject(
+                "SELECT SUM(net) FROM settlement_ledger WHERE merchant_id = 'merch-1'", BigDecimal.class))
+                .isEqualByComparingTo("0.00");
     }
 
     @Test
