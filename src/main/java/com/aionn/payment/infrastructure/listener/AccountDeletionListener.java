@@ -26,7 +26,7 @@ public class AccountDeletionListener {
     public void onAccountDeleted(AccountDeletedIntegrationEvent event) {
         long methods = paymentMethodRepository.deleteByUserId(event.userId());
         long preferences = paymentPreferenceRepository.deleteByUserId(event.userId());
-        log.info("Account {} deleted: removed {} payment methods and {} payment preferences",
-                event.userId(), methods, preferences);
+        log.info("Account deleted: removed {} payment methods and {} payment preferences",
+                methods, preferences);
     }
 }
