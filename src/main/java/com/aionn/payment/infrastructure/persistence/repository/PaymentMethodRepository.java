@@ -7,5 +7,7 @@ import java.util.List;
 
 public interface PaymentMethodRepository extends JpaRepository<PaymentMethodEntity, String> {
     List<PaymentMethodEntity> findByUserIdAndStatusNot(String userId, String excludedStatus);
+
+    long deleteByUserId(String userId);
 }
 

@@ -4,4 +4,5 @@ import com.aionn.payment.infrastructure.persistence.entity.PaymentPreferenceEnti
 import org.springframework.data.jpa.repository.JpaRepository;
 
 public interface PaymentPreferenceRepository extends JpaRepository<PaymentPreferenceEntity, String> {
+    long deleteByUserId(String userId);
 }
