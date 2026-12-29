@@ -24,6 +24,9 @@ public class Payment extends AggregateRoot {
         private final String idempotencyKey;
         private PaymentStatus status;
         private String transactionNo;
+        // Stripe Connect destination account that received the funds directly,
+        // or null when the funds were captured into the platform account.
+        private String connectedAccountId;
         private String invoiceUrl;
         private String errorCode;
         private String errorReason;
@@ -51,6 +54,30 @@ public class Payment extends AggregateRoot {
                         Instant updatedAt,
                         Instant paidAt,
                         Instant failedAt) {
+                this(paymentId, orderId, userId, paymentMethodId, amount, gateway, idempotencyKey,
+                                status, transactionNo, invoiceUrl, errorCode, errorReason, refundedAmount,
+                                createdAt, updatedAt, paidAt, failedAt, null);
+        }
+
+        public Payment(
+                        String paymentId,
+                        String orderId,
+                        String userId,
+                        String paymentMethodId,
+                        Money amount,
+                        PaymentGatewayKind gateway,
+                        String idempotencyKey,
+                        PaymentStatus status,
+                        String transactionNo,
+                        String invoiceUrl,
+                        String errorCode,
+                        String errorReason,
+                        Money refundedAmount,
+                        Instant createdAt,
+                        Instant updatedAt,
+                        Instant paidAt,
+                        Instant failedAt,
+                        String connectedAccountId) {
                 this.paymentId = paymentId;
                 this.orderId = orderId;
                 this.userId = userId;
@@ -68,6 +95,7 @@ public class Payment extends AggregateRoot {
                 this.updatedAt = updatedAt;
                 this.paidAt = paidAt;
                 this.failedAt = failedAt;
+                this.connectedAccountId = connectedAccountId;
         }
 
         public static Payment initiate(
@@ -125,6 +153,18 @@ public class Payment extends AggregateRoot {
                 }
                 this.transactionNo = transactionNo;
                 this.updatedAt = now;
+        }
+
+        public void recordConnectedAccount(String connectedAccountId, Instant now) {
+                if (connectedAccountId == null || connectedAccountId.isBlank()) {
+                        return;
+                }
+                this.connectedAccountId = connectedAccountId.trim();
+                this.updatedAt = now;
+        }
+
+        public boolean isSettledToConnectedAccount() {
+                return connectedAccountId != null && !connectedAccountId.isBlank();
         }
 
         public void markFailed(String errorCode, String reason, Instant now) {

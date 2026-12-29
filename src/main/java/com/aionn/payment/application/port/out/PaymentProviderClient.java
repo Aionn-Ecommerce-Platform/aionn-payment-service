@@ -43,11 +43,17 @@ public interface PaymentProviderClient {
                         String authUrl,
                         String declineCode,
                         String declineReason,
-                        String clientSecret) {
+                        String clientSecret,
+                        String connectedAccountId) {
 
                 public Authorization(boolean captured, String transactionNo, String authUrl,
                                 String declineCode, String declineReason) {
-                        this(captured, transactionNo, authUrl, declineCode, declineReason, null);
+                        this(captured, transactionNo, authUrl, declineCode, declineReason, null, null);
+                }
+
+                public Authorization(boolean captured, String transactionNo, String authUrl,
+                                String declineCode, String declineReason, String clientSecret) {
+                        this(captured, transactionNo, authUrl, declineCode, declineReason, clientSecret, null);
                 }
         }
 

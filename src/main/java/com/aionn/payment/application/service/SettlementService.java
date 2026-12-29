@@ -1,8 +1,7 @@
 package com.aionn.payment.application.service;
 
-import java.util.List;
-
 import com.aionn.payment.application.port.out.MerchantBalancePersistencePort;
+import com.aionn.payment.application.port.out.PaymentPersistencePort;
 import com.aionn.payment.application.port.out.SettlementLedgerPersistencePort;
 import com.aionn.payment.domain.model.MerchantBalance;
 import com.aionn.payment.domain.model.SettlementLedgerEntry;
@@ -11,8 +10,8 @@ import com.aionn.sharedkernel.domain.vo.Money;
 import com.aionn.contracts.port.catalog.PlatformCommissionQueryPort;
 import com.aionn.contracts.port.ordering.OrderQueryPort;
 import com.aionn.sharedkernel.util.Sha256Hasher;
-import lombok.RequiredArgsConstructor;
 import lombok.extern.slf4j.Slf4j;
+import org.springframework.beans.factory.annotation.Autowired;
 import org.springframework.stereotype.Service;
 import org.springframework.transaction.annotation.Transactional;
 
@@ -20,10 +19,10 @@ import java.math.BigDecimal;
 import java.math.RoundingMode;
 import java.time.Clock;
 import java.time.Instant;
+import java.util.List;
 
 @Slf4j
 @Service
-@RequiredArgsConstructor
 @Transactional
 public class SettlementService {
 
@@ -31,7 +30,31 @@ public class SettlementService {
     private final SettlementLedgerPersistencePort ledgerRepo;
     private final OrderQueryPort orderQueryPort;
     private final PlatformCommissionQueryPort platformCommissionQueryPort;
+    private final PaymentPersistencePort paymentPersistencePort;
     private final Clock clock;
+
+    public SettlementService(MerchantBalancePersistencePort balanceRepo,
+            SettlementLedgerPersistencePort ledgerRepo,
+            OrderQueryPort orderQueryPort,
+            PlatformCommissionQueryPort platformCommissionQueryPort,
+            Clock clock) {
+        this(balanceRepo, ledgerRepo, orderQueryPort, platformCommissionQueryPort, null, clock);
+    }
+
+    @Autowired
+    public SettlementService(MerchantBalancePersistencePort balanceRepo,
+            SettlementLedgerPersistencePort ledgerRepo,
+            OrderQueryPort orderQueryPort,
+            PlatformCommissionQueryPort platformCommissionQueryPort,
+            PaymentPersistencePort paymentPersistencePort,
+            Clock clock) {
+        this.balanceRepo = balanceRepo;
+        this.ledgerRepo = ledgerRepo;
+        this.orderQueryPort = orderQueryPort;
+        this.platformCommissionQueryPort = platformCommissionQueryPort;
+        this.paymentPersistencePort = paymentPersistencePort;
+        this.clock = clock;
+    }
 
     public void onOrderApproved(String orderId, String paymentId) {
         String effectId = effectId("SALE", orderId);
@@ -44,8 +67,21 @@ public class SettlementService {
         BigDecimal rate = platformCommissionQueryPort.getPlatformCommissionRate();
         BigDecimal commission = currencyAmount(order.totalAmount().multiply(rate), order.currency());
         BigDecimal net = currencyAmount(order.totalAmount().subtract(commission), order.currency());
-
         Instant now = clock.instant();
+
+        if (settledToConnectedAccount(paymentId)) {
+            // Destination charge: the seller's connected Stripe account already received
+            // the funds. Record an audit entry only; never credit the internal balance
+            // (which the seller can withdraw through payouts).
+            ledgerRepo.save(new SettlementLedgerEntry(
+                    effectId,
+                    order.merchantId(), orderId, paymentId, null,
+                    SettlementKind.CONNECT_SALE, order.totalAmount(), commission, net,
+                    BigDecimal.ZERO, BigDecimal.ZERO, BigDecimal.ZERO,
+                    order.currency(), "Stripe Connect destination charge", now));
+            return;
+        }
+
         MerchantBalance balance = loadOrCreate(order.merchantId(), order.currency(), now);
         if (ledgerRepo.existsById(effectId)) return;
         BigDecimal repaidReceivable = balance.addPendingAfterReceivable(net, now);
@@ -123,7 +159,20 @@ public class SettlementService {
             BigDecimal refundAmount, String currency) {
         String effectId = effectId("REFUND", refundId);
         if (ledgerRepo.existsById(effectId)) return;
-        SettlementLedgerEntry sale = findSaleEntry(orderId);
+        List<SettlementLedgerEntry> initialEntries = ledgerRepo.findByOrder(orderId);
+        SettlementLedgerEntry connectSale = initialEntries.stream()
+                .filter(entry -> entry.getKind() == SettlementKind.CONNECT_SALE)
+                .findFirst()
+                .orElse(null);
+        if (connectSale != null) {
+            recordConnectRefund(effectId, orderId, paymentId, connectSale, refundAmount, currency,
+                    initialEntries);
+            return;
+        }
+        SettlementLedgerEntry sale = initialEntries.stream()
+                .filter(entry -> entry.getKind() == SettlementKind.SALE)
+                .findFirst()
+                .orElse(null);
         if (sale == null) return;
         MerchantBalance balance = balanceRepo.lockForUpdate(sale.getMerchantId(), currency).orElse(null);
         if (balance == null) return;
@@ -142,19 +191,8 @@ public class SettlementService {
                 || !sale.getCurrency().equals(currency)) {
             return;
         }
-        BigDecimal previouslyRefundedGross = entries.stream()
-                .filter(entry -> entry.getKind() == SettlementKind.REFUND)
-                .map(SettlementLedgerEntry::getGross)
-                .reduce(BigDecimal.ZERO, BigDecimal::add);
-        BigDecimal previouslyAllocatedNet = entries.stream()
-                .filter(entry -> entry.getKind() == SettlementKind.REFUND)
-                .map(SettlementLedgerEntry::getNet)
-                .map(BigDecimal::abs)
-                .reduce(BigDecimal.ZERO, BigDecimal::add);
-        BigDecimal cumulativeRefund = previouslyRefundedGross.add(refundAmount).min(sale.getGross());
-        BigDecimal cumulativeProportion = cumulativeRefund.divide(sale.getGross(), 8, RoundingMode.HALF_UP);
-        BigDecimal cumulativeNet = currencyAmount(sale.getNet().multiply(cumulativeProportion), currency);
-        BigDecimal netDeduct = cumulativeNet.subtract(previouslyAllocatedNet);
+        BigDecimal netDeduct = netRefundDeduction(sale, SettlementKind.REFUND, entries,
+                refundAmount, currency);
         if (netDeduct.signum() <= 0) return;
 
         Instant now = clock.instant();
@@ -167,6 +205,53 @@ public class SettlementService {
                 SettlementKind.REFUND, refundAmount, BigDecimal.ZERO, netDeduct.negate(),
                 allocation.pending().negate(), allocation.available().negate(), allocation.receivable(),
                 currency, "payment refunded", now));
+    }
+
+    private void recordConnectRefund(String effectId, String orderId, String paymentId,
+            SettlementLedgerEntry sale, BigDecimal refundAmount, String currency,
+            List<SettlementLedgerEntry> entries) {
+        if (refundAmount == null || refundAmount.signum() <= 0
+                || !sale.getCurrency().equals(currency)) {
+            return;
+        }
+        BigDecimal netDeduct = netRefundDeduction(sale, SettlementKind.CONNECT_REFUND, entries,
+                refundAmount, currency);
+        if (netDeduct.signum() <= 0) return;
+        // The refund is reversed on the seller's connected Stripe account, so no
+        // internal pending/available/receivable balance is affected. Keep an audit
+        // entry with zero deltas so the ledger remains a complete trail.
+        ledgerRepo.save(new SettlementLedgerEntry(
+                effectId,
+                sale.getMerchantId(), orderId, paymentId, null,
+                SettlementKind.CONNECT_REFUND, refundAmount, BigDecimal.ZERO, netDeduct.negate(),
+                BigDecimal.ZERO, BigDecimal.ZERO, BigDecimal.ZERO,
+                currency, "Stripe Connect payment refunded", clock.instant()));
+    }
+
+    private static BigDecimal netRefundDeduction(SettlementLedgerEntry sale, SettlementKind refundKind,
+            List<SettlementLedgerEntry> entries, BigDecimal refundAmount, String currency) {
+        BigDecimal previouslyRefundedGross = entries.stream()
+                .filter(entry -> entry.getKind() == refundKind)
+                .map(SettlementLedgerEntry::getGross)
+                .reduce(BigDecimal.ZERO, BigDecimal::add);
+        BigDecimal previouslyAllocatedNet = entries.stream()
+                .filter(entry -> entry.getKind() == refundKind)
+                .map(SettlementLedgerEntry::getNet)
+                .map(BigDecimal::abs)
+                .reduce(BigDecimal.ZERO, BigDecimal::add);
+        BigDecimal cumulativeRefund = previouslyRefundedGross.add(refundAmount).min(sale.getGross());
+        BigDecimal cumulativeProportion = cumulativeRefund.divide(sale.getGross(), 8, RoundingMode.HALF_UP);
+        BigDecimal cumulativeNet = currencyAmount(sale.getNet().multiply(cumulativeProportion), currency);
+        return cumulativeNet.subtract(previouslyAllocatedNet);
+    }
+
+    private boolean settledToConnectedAccount(String paymentId) {
+        if (paymentId == null || paymentId.isBlank() || paymentPersistencePort == null) {
+            return false;
+        }
+        return paymentPersistencePort.findById(paymentId)
+                .map(com.aionn.payment.domain.model.Payment::isSettledToConnectedAccount)
+                .orElse(false);
     }
 
     private MerchantBalance loadOrCreate(String merchantId, String currency, Instant now) {

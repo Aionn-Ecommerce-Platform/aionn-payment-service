@@ -28,7 +28,8 @@ public class PaymentDomainMapper {
                 e.getCreatedAt(),
                 e.getUpdatedAt(),
                 e.getPaidAt(),
-                e.getFailedAt());
+                e.getFailedAt(),
+                e.getConnectedAccountId());
     }
 
     public PaymentEntity toEntity(Payment p, PaymentEntity existing) {
@@ -46,6 +47,7 @@ public class PaymentDomainMapper {
         entity.setRefundedAmount(p.getRefundedAmount().amount());
         entity.setStatus(p.getStatus().name());
         entity.setTransactionNo(p.getTransactionNo());
+        entity.setConnectedAccountId(p.getConnectedAccountId());
         entity.setInvoiceUrl(p.getInvoiceUrl());
         entity.setErrorCode(p.getErrorCode());
         entity.setErrorReason(p.getErrorReason());

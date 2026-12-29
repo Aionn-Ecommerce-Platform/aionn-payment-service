@@ -88,20 +88,24 @@ public class StripePaymentProviderClient implements PaymentProviderClient {
                     .putMetadata("userId", request.userId())
                     .putMetadata(PAYMENT_ID_KEY, request.paymentId());
 
+            String connectedAccountId = null;
             if (request.merchantId() != null) {
-                merchantQueryPort.findStripeConnectInfo(request.merchantId())
+                var connectInfo = merchantQueryPort.findStripeConnectInfo(request.merchantId())
                         .filter(info -> info.chargesEnabled())
-                        .ifPresent(info -> {
-                            BigDecimal rate = platformCommissionQueryPort.getPlatformCommissionRate();
-                            long fee = toMinorUnits(
-                                    request.amount().multiply(rate).setScale(2, RoundingMode.HALF_UP),
-                                    request.currency());
-                            params.setApplicationFeeAmount(fee);
-                            params.setTransferData(
-                                    PaymentIntentCreateParams.TransferData.builder()
-                                            .setDestination(info.stripeAccountId())
-                                            .build());
-                        });
+                        .filter(info -> info.stripeAccountId() != null && !info.stripeAccountId().isBlank());
+                if (connectInfo.isPresent()) {
+                    var info = connectInfo.get();
+                    BigDecimal rate = platformCommissionQueryPort.getPlatformCommissionRate();
+                    long fee = toMinorUnits(
+                            request.amount().multiply(rate).setScale(2, RoundingMode.HALF_UP),
+                            request.currency());
+                    params.setApplicationFeeAmount(fee);
+                    params.setTransferData(
+                            PaymentIntentCreateParams.TransferData.builder()
+                                    .setDestination(info.stripeAccountId())
+                                    .build());
+                    connectedAccountId = info.stripeAccountId();
+                }
             }
             if (request.paymentMethodToken() != null && !request.paymentMethodToken().isBlank()) {
                 String token = request.paymentMethodToken();
@@ -144,19 +148,21 @@ public class StripePaymentProviderClient implements PaymentProviderClient {
                     request.orderId(), intent.getId(), status);
 
             return switch (status) {
-                case "succeeded" -> new Authorization(true, intent.getId(), null, null, null, null);
+                case "succeeded" -> new Authorization(true, intent.getId(), null, null, null, null,
+                        connectedAccountId);
                 case "requires_action" -> {
                     String redirectUrl = intent.getNextAction() != null
                             && intent.getNextAction().getRedirectToUrl() != null
                                     ? intent.getNextAction().getRedirectToUrl().getUrl()
                                     : null;
                     yield new Authorization(false, intent.getId(), redirectUrl, null, null,
-                            intent.getClientSecret());
+                            intent.getClientSecret(), connectedAccountId);
                 }
                 case "requires_payment_method" -> new Authorization(false, intent.getId(), null,
-                        "STRIPE_CARD_DECLINED", "Card was declined", null);
+                        "STRIPE_CARD_DECLINED", "Card was declined", null, connectedAccountId);
                 default -> new Authorization(false, intent.getId(), null,
-                        "STRIPE_UNEXPECTED_STATUS", "Unexpected PaymentIntent status: " + status, null);
+                        "STRIPE_UNEXPECTED_STATUS", "Unexpected PaymentIntent status: " + status, null,
+                        connectedAccountId);
             };
         } catch (StripeException ex) {
             log.warn("Stripe authorize failed: {}", ex.getMessage());

@@ -489,6 +489,63 @@ class PaymentServiceTest {
         }
 
         @Test
+        void initiateCapturedConnectPaymentRecordsConnectedAccountBeforeConfirm() {
+                when(paymentPersistencePort.findByIdempotencyKey("idem-connect-captured"))
+                                .thenReturn(Optional.empty());
+                when(paymentPersistencePort.save(any(Payment.class))).thenAnswer(inv -> inv.getArgument(0));
+                when(providerRouter.route(PaymentGatewayKind.STRIPE)).thenReturn(providerClient);
+                when(orderQueryPort.findOrderSummary("o-connect")).thenReturn(Optional.of(
+                                orderSummary("o-connect", "u1", new BigDecimal("100"), "VND")));
+                when(providerClient.authorize(any())).thenReturn(new PaymentProviderClient.Authorization(
+                                true, "txn-connect", null, null, null, null, "acct_seller"));
+                Payment payment = Payment.initiate("p-connect", "o-connect", "u1", null,
+                                Money.of(new BigDecimal("100"), "VND"),
+                                PaymentGatewayKind.STRIPE, "idem-connect-captured", fixedInstant);
+                when(paymentPersistencePort.findById(any())).thenReturn(Optional.of(payment));
+                when(paymentPersistencePort.lockById(any())).thenReturn(Optional.of(payment));
+
+                PaymentInitiation result = service.initiate(new InitiatePaymentCommand(
+                                "o-connect", "u1", null, PaymentGatewayKind.STRIPE, "idem-connect-captured"));
+
+                assertThat(result.payment().getStatus()).isEqualTo(PaymentStatus.PAID);
+                assertThat(result.payment().getConnectedAccountId()).isEqualTo("acct_seller");
+                ArgumentCaptor<Payment> saved = ArgumentCaptor.forClass(Payment.class);
+                verify(paymentPersistencePort, org.mockito.Mockito.atLeastOnce()).save(saved.capture());
+                assertThat(saved.getAllValues())
+                                .anyMatch(p -> "acct_seller".equals(p.getConnectedAccountId()));
+        }
+
+        @Test
+        void initiateAsyncConnectPaymentPersistsConnectedAccount() {
+                when(paymentPersistencePort.findByIdempotencyKey("idem-connect-async"))
+                                .thenReturn(Optional.empty());
+                java.util.concurrent.atomic.AtomicReference<Payment> persisted =
+                                new java.util.concurrent.atomic.AtomicReference<>();
+                when(paymentPersistencePort.save(any(Payment.class))).thenAnswer(invocation -> {
+                        Payment payment = invocation.getArgument(0);
+                        persisted.set(payment);
+                        return payment;
+                });
+                when(providerRouter.route(PaymentGatewayKind.STRIPE)).thenReturn(providerClient);
+                when(orderQueryPort.findOrderSummary("o-connect-async")).thenReturn(Optional.of(
+                                orderSummary("o-connect-async", "u1", new BigDecimal("100"), "VND")));
+                when(providerClient.authorize(any())).thenReturn(new PaymentProviderClient.Authorization(
+                                false, "pi_connect_async", "https://stripe.example/3ds",
+                                null, null, "secret", "acct_seller"));
+                when(paymentPersistencePort.lockById(anyString()))
+                                .thenAnswer(invocation -> Optional.ofNullable(persisted.get()));
+
+                PaymentInitiation result = service.initiate(new InitiatePaymentCommand(
+                                "o-connect-async", "u1", null, PaymentGatewayKind.STRIPE,
+                                "idem-connect-async"));
+
+                assertThat(result.payment().getStatus()).isEqualTo(PaymentStatus.INITIATED);
+                assertThat(result.payment().getConnectedAccountId()).isEqualTo("acct_seller");
+                assertThat(result.payment().getTransactionNo()).isEqualTo("pi_connect_async");
+                assertThat(result.redirectUrl()).isEqualTo("https://stripe.example/3ds");
+        }
+
+        @Test
         void initiateDeclineCodeDirectly() {
                 when(paymentPersistencePort.findByIdempotencyKey("idem-decline")).thenReturn(Optional.empty());
                 when(paymentPersistencePort.save(any(Payment.class))).thenAnswer(inv -> inv.getArgument(0));

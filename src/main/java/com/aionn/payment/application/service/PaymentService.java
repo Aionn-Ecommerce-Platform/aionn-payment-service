@@ -173,6 +173,16 @@ public class PaymentService {
         PaymentProviderClient.Authorization auth = client.authorize(authorizationRequest);
 
         if (auth.captured()) {
+            if (hasText(auth.connectedAccountId())) {
+                String savedPaymentId = saved.getPaymentId();
+                saved = inTransaction(() -> {
+                    Payment locked = paymentPersistencePort.lockById(savedPaymentId)
+                            .orElseThrow(() -> new PaymentException(
+                                    PaymentErrorCode.PAYMENT_NOT_FOUND));
+                    locked.recordConnectedAccount(auth.connectedAccountId(), clock.instant());
+                    return paymentPersistencePort.save(locked);
+                });
+            }
             Payment confirmed = confirm(new ConfirmPaymentCommand(
                     saved.getPaymentId(), auth.transactionNo(), totalAmount, currency));
             return new PaymentInitiation(confirmed, null);
@@ -181,13 +191,15 @@ public class PaymentService {
                     auth.declineCode(), auth.declineReason()));
             return new PaymentInitiation(failed, null);
         }
-        if (auth.transactionNo() != null && !auth.transactionNo().isBlank()) {
+        if ((auth.transactionNo() != null && !auth.transactionNo().isBlank())
+                || hasText(auth.connectedAccountId())) {
             String savedPaymentId = saved.getPaymentId();
             saved = inTransaction(() -> {
                 Payment locked = paymentPersistencePort.lockById(savedPaymentId)
                         .orElseThrow(() -> new PaymentException(
                                 PaymentErrorCode.PAYMENT_NOT_FOUND));
                 locked.recordTransactionNo(auth.transactionNo(), clock.instant());
+                locked.recordConnectedAccount(auth.connectedAccountId(), clock.instant());
                 return paymentPersistencePort.save(locked);
             });
         }
@@ -656,6 +668,10 @@ public class PaymentService {
 
     private record PaymentInitiationHandoff(String redirectUrl, String clientSecret) {
         private static final PaymentInitiationHandoff NONE = new PaymentInitiationHandoff(null, null);
+    }
+
+    private static boolean hasText(String value) {
+        return value != null && !value.isBlank();
     }
 
     private static String effectiveOrderId(InitiatePaymentCommand command) {

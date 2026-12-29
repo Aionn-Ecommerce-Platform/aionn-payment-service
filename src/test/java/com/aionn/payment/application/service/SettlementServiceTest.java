@@ -3,9 +3,13 @@ package com.aionn.payment.application.service;
 import java.util.List;
 
 import com.aionn.payment.application.port.out.MerchantBalancePersistencePort;
+import com.aionn.payment.application.port.out.PaymentPersistencePort;
 import com.aionn.payment.application.port.out.SettlementLedgerPersistencePort;
 import com.aionn.payment.domain.model.MerchantBalance;
+import com.aionn.payment.domain.model.Payment;
 import com.aionn.payment.domain.model.SettlementLedgerEntry;
+import com.aionn.payment.domain.valueobject.PaymentGatewayKind;
+import com.aionn.sharedkernel.domain.vo.Money;
 
 import com.aionn.contracts.port.catalog.PlatformCommissionQueryPort;
 import com.aionn.contracts.port.ordering.OrderQueryPort;
@@ -37,6 +41,8 @@ class SettlementServiceTest {
     private OrderQueryPort orderQueryPort;
     @Mock
     private PlatformCommissionQueryPort platformCommissionQueryPort;
+    @Mock
+    private PaymentPersistencePort paymentPersistencePort;
 
     private Clock clock;
     private SettlementService service;
@@ -47,7 +53,25 @@ class SettlementServiceTest {
         lenient().when(platformCommissionQueryPort.getPlatformCommissionRate())
                 .thenReturn(new BigDecimal("0.0500"));
         service = new SettlementService(balanceRepo, ledgerRepo, orderQueryPort,
-                platformCommissionQueryPort, clock);
+                platformCommissionQueryPort, paymentPersistencePort, clock);
+    }
+
+    private Payment payment(String paymentId, String connectedAccountId) {
+        Payment payment = Payment.initiate(paymentId, "order-1", "user-1", null,
+                Money.of(new BigDecimal("100"), "VND"), PaymentGatewayKind.STRIPE,
+                "idem-" + paymentId, clock.instant());
+        if (connectedAccountId != null) {
+            payment.recordConnectedAccount(connectedAccountId, clock.instant());
+        }
+        return payment;
+    }
+
+    private SettlementLedgerEntry connectSale() {
+        return new SettlementLedgerEntry("sle-connect-1", "merch-1", "order-1", "pay-connect", null,
+                SettlementLedgerEntry.SettlementKind.CONNECT_SALE, BigDecimal.valueOf(100),
+                BigDecimal.valueOf(5), BigDecimal.valueOf(95),
+                BigDecimal.ZERO, BigDecimal.ZERO, BigDecimal.ZERO,
+                "VND", null, clock.instant());
     }
 
     @Test
@@ -299,6 +323,96 @@ class SettlementServiceTest {
                 BigDecimal.valueOf(100), "VND");
 
         verify(balanceRepo, never()).lockForUpdate(anyString(), anyString());
+        verify(ledgerRepo, never()).save(any());
+    }
+
+    @Test
+    void connectSaleRecordsAuditEntryWithoutCreditingBalance() {
+        OrderQueryPort.OrderSummary summary = new OrderQueryPort.OrderSummary(
+                "order-1", "user-1", "merch-1", BigDecimal.valueOf(100), "VND");
+        when(orderQueryPort.findOrderSummary("order-1")).thenReturn(Optional.of(summary));
+        when(paymentPersistencePort.findById("pay-connect"))
+                .thenReturn(Optional.of(payment("pay-connect", "acct_seller")));
+
+        service.onOrderApproved("order-1", "pay-connect");
+
+        verifyNoInteractions(balanceRepo);
+        ArgumentCaptor<SettlementLedgerEntry> captor =
+                ArgumentCaptor.forClass(SettlementLedgerEntry.class);
+        verify(ledgerRepo).save(captor.capture());
+        SettlementLedgerEntry entry = captor.getValue();
+        assertEquals(SettlementLedgerEntry.SettlementKind.CONNECT_SALE, entry.getKind());
+        assertEquals(0, entry.getGross().compareTo(BigDecimal.valueOf(100)));
+        assertEquals(0, entry.getCommission().compareTo(BigDecimal.valueOf(5)));
+        assertEquals(0, entry.getNet().compareTo(BigDecimal.valueOf(95)));
+        assertEquals(0, entry.getPendingDelta().compareTo(BigDecimal.ZERO));
+        assertEquals(0, entry.getAvailableDelta().compareTo(BigDecimal.ZERO));
+        assertEquals(0, entry.getReceivableDelta().compareTo(BigDecimal.ZERO));
+        assertEquals("pay-connect", entry.getPaymentId());
+    }
+
+    @Test
+    void cardPaymentWithoutConnectedAccountStillCreditsPendingBalance() {
+        OrderQueryPort.OrderSummary summary = new OrderQueryPort.OrderSummary(
+                "order-1", "user-1", "merch-1", BigDecimal.valueOf(100), "VND");
+        when(orderQueryPort.findOrderSummary("order-1")).thenReturn(Optional.of(summary));
+        when(paymentPersistencePort.findById("pay-card"))
+                .thenReturn(Optional.of(payment("pay-card", null)));
+        MerchantBalance balance = MerchantBalance.empty("merch-1", "VND", clock.instant());
+        when(balanceRepo.createIfAbsentAndLock("merch-1", "VND", clock.instant())).thenReturn(balance);
+
+        service.onOrderApproved("order-1", "pay-card");
+
+        assertEquals(0, balance.getPending().compareTo(BigDecimal.valueOf(95)));
+        ArgumentCaptor<SettlementLedgerEntry> captor =
+                ArgumentCaptor.forClass(SettlementLedgerEntry.class);
+        verify(ledgerRepo).save(captor.capture());
+        assertEquals(SettlementLedgerEntry.SettlementKind.SALE, captor.getValue().getKind());
+        assertEquals(0, captor.getValue().getPendingDelta().compareTo(BigDecimal.valueOf(95)));
+    }
+
+    @Test
+    void connectOrderCompletionDoesNotMoveBalanceToAvailable() {
+        OrderQueryPort.OrderSummary summary = new OrderQueryPort.OrderSummary(
+                "order-1", "user-1", "merch-1", BigDecimal.valueOf(100), "VND");
+        when(orderQueryPort.findOrderSummary("order-1")).thenReturn(Optional.of(summary));
+        when(ledgerRepo.findByOrder("order-1")).thenReturn(List.of(connectSale()));
+
+        service.onOrderCompleted("order-1");
+
+        verifyNoInteractions(balanceRepo);
+        verify(ledgerRepo, never()).save(any());
+    }
+
+    @Test
+    void connectRefundRecordsAuditEntryWithoutBalanceOrReceivableChanges() {
+        when(ledgerRepo.findByOrder("order-1")).thenReturn(List.of(connectSale()));
+
+        service.onPaymentRefunded("order-1", "pay-connect", "refund-connect-1",
+                BigDecimal.valueOf(100), "VND");
+
+        verifyNoInteractions(balanceRepo);
+        ArgumentCaptor<SettlementLedgerEntry> captor =
+                ArgumentCaptor.forClass(SettlementLedgerEntry.class);
+        verify(ledgerRepo).save(captor.capture());
+        SettlementLedgerEntry entry = captor.getValue();
+        assertEquals(SettlementLedgerEntry.SettlementKind.CONNECT_REFUND, entry.getKind());
+        assertEquals(0, entry.getGross().compareTo(BigDecimal.valueOf(100)));
+        assertEquals(0, entry.getNet().compareTo(BigDecimal.valueOf(-95)));
+        assertEquals(0, entry.getPendingDelta().compareTo(BigDecimal.ZERO));
+        assertEquals(0, entry.getAvailableDelta().compareTo(BigDecimal.ZERO));
+        assertEquals(0, entry.getReceivableDelta().compareTo(BigDecimal.ZERO));
+    }
+
+    @Test
+    void duplicateConnectRefundEffectIsIgnored() {
+        when(ledgerRepo.existsById(anyString())).thenReturn(true);
+
+        service.onPaymentRefunded("order-1", "pay-connect", "refund-connect-dup",
+                BigDecimal.valueOf(100), "VND");
+
+        verifyNoInteractions(balanceRepo);
+        verify(ledgerRepo, never()).findByOrder(anyString());
         verify(ledgerRepo, never()).save(any());
     }
 }

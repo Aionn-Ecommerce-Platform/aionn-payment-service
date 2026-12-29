@@ -11,9 +11,11 @@ import com.stripe.model.Refund;
 import com.stripe.model.StripeObject;
 import com.stripe.net.RequestOptions;
 import com.stripe.net.Webhook;
+import com.stripe.param.PaymentIntentCreateParams;
 import org.junit.jupiter.api.BeforeEach;
 import org.junit.jupiter.api.Test;
 import org.junit.jupiter.api.extension.ExtendWith;
+import org.mockito.ArgumentCaptor;
 import org.mockito.Mock;
 import org.mockito.MockedStatic;
 import org.mockito.Mockito;
@@ -198,6 +200,67 @@ class StripePaymentProviderClientTest {
     void replayAuthorizationShouldReturnNullWithoutTransactionNo() {
         assertNull(client.replayAuthorization(null));
         assertNull(client.replayAuthorization(" "));
+    }
+
+    @Test
+    void authorizeSendsDestinationChargeAndReturnsConnectedAccountForEnabledConnectMerchant() {
+        MerchantQueryPort.StripeConnectInfo info = mock(MerchantQueryPort.StripeConnectInfo.class);
+        when(info.chargesEnabled()).thenReturn(true);
+        when(info.stripeAccountId()).thenReturn("acct_seller");
+        when(merchantQueryPort.findStripeConnectInfo("merchant-1")).thenReturn(Optional.of(info));
+        when(platformCommissionQueryPort.getPlatformCommissionRate()).thenReturn(new BigDecimal("0.10"));
+
+        try (MockedStatic<PaymentIntent> mockedIntent = Mockito.mockStatic(PaymentIntent.class)) {
+            PaymentIntent mockIntent = mock(PaymentIntent.class);
+            when(mockIntent.getId()).thenReturn("pi_connect");
+            when(mockIntent.getStatus()).thenReturn("succeeded");
+            mockedIntent.when(() -> PaymentIntent.create(any(PaymentIntentCreateParams.class),
+                    any(RequestOptions.class))).thenReturn(mockIntent);
+
+            PaymentProviderClient.Authorization auth = client.authorize(
+                    new PaymentProviderClient.AuthorizationRequest(
+                            "pay-1", "order-1", "user-1", "merchant-1", "tok_visa",
+                            BigDecimal.TEN, "USD", "idemp-key", "url"));
+
+            assertNotNull(auth);
+            assertTrue(auth.captured());
+            assertEquals("acct_seller", auth.connectedAccountId());
+            ArgumentCaptor<PaymentIntentCreateParams> captor =
+                    ArgumentCaptor.forClass(PaymentIntentCreateParams.class);
+            mockedIntent.verify(() -> PaymentIntent.create(captor.capture(), any(RequestOptions.class)));
+            assertNotNull(captor.getValue().getTransferData());
+            assertEquals("acct_seller", captor.getValue().getTransferData().getDestination());
+            assertEquals(100L, captor.getValue().getApplicationFeeAmount());
+        }
+    }
+
+    @Test
+    void authorizeWithoutEnabledConnectAccountLeavesConnectedAccountUnset() {
+        MerchantQueryPort.StripeConnectInfo info = mock(MerchantQueryPort.StripeConnectInfo.class);
+        when(info.chargesEnabled()).thenReturn(false);
+        when(merchantQueryPort.findStripeConnectInfo("merchant-1")).thenReturn(Optional.of(info));
+
+        try (MockedStatic<PaymentIntent> mockedIntent = Mockito.mockStatic(PaymentIntent.class)) {
+            PaymentIntent mockIntent = mock(PaymentIntent.class);
+            when(mockIntent.getId()).thenReturn("pi_platform");
+            when(mockIntent.getStatus()).thenReturn("succeeded");
+            mockedIntent.when(() -> PaymentIntent.create(any(PaymentIntentCreateParams.class),
+                    any(RequestOptions.class))).thenReturn(mockIntent);
+
+            PaymentProviderClient.Authorization auth = client.authorize(
+                    new PaymentProviderClient.AuthorizationRequest(
+                            "pay-1", "order-1", "user-1", "merchant-1", "tok_visa",
+                            BigDecimal.TEN, "USD", "idemp-key", "url"));
+
+            assertNotNull(auth);
+            assertTrue(auth.captured());
+            assertNull(auth.connectedAccountId());
+            ArgumentCaptor<PaymentIntentCreateParams> captor =
+                    ArgumentCaptor.forClass(PaymentIntentCreateParams.class);
+            mockedIntent.verify(() -> PaymentIntent.create(captor.capture(), any(RequestOptions.class)));
+            assertNull(captor.getValue().getTransferData());
+            assertNull(captor.getValue().getApplicationFeeAmount());
+        }
     }
 
     @Test
