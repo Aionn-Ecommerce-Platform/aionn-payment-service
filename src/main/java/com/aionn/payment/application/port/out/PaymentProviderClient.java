@@ -13,6 +13,18 @@ public interface PaymentProviderClient {
         // Async gateways return {@code authUrl} populated and {@code captured=false}.
         Authorization authorize(AuthorizationRequest request);
 
+        // Resolves the destination account for a merchant before authorization so the
+        // payment can persist its routing before capture can be observed by a webhook.
+        default String resolveConnectedAccountId(String merchantId) {
+                return null;
+        }
+
+        // Reads the destination account stored on an existing provider transaction.
+        // Used to classify legacy payments captured before Connect routing was persisted.
+        default String resolveConnectedAccountIdForTransaction(String transactionNo) {
+                return null;
+        }
+
         // Rebuilds pending authorization handoff data (for example a Stripe 3DS challenge)
         // when an idempotent initiation request is replayed.
         default Authorization replayAuthorization(String transactionNo) {
@@ -34,7 +46,23 @@ public interface PaymentProviderClient {
                         BigDecimal amount,
                         String currency,
                         String idempotencyKey,
-                        String returnUrl) {
+                        String returnUrl,
+                        String connectedAccountId,
+                        boolean connectedAccountResolved) {
+
+                public AuthorizationRequest(String paymentId, String orderId, String userId, String merchantId,
+                                String paymentMethodToken, BigDecimal amount, String currency,
+                                String idempotencyKey, String returnUrl) {
+                        this(paymentId, orderId, userId, merchantId, paymentMethodToken, amount, currency,
+                                        idempotencyKey, returnUrl, null, false);
+                }
+
+                public AuthorizationRequest(String paymentId, String orderId, String userId, String merchantId,
+                                String paymentMethodToken, BigDecimal amount, String currency,
+                                String idempotencyKey, String returnUrl, String connectedAccountId) {
+                        this(paymentId, orderId, userId, merchantId, paymentMethodToken, amount, currency,
+                                        idempotencyKey, returnUrl, connectedAccountId, true);
+                }
         }
 
         record Authorization(

@@ -30,6 +30,7 @@ import static org.mockito.ArgumentMatchers.*;
 import static org.mockito.Mockito.mock;
 import static org.mockito.Mockito.when;
 import static org.mockito.Mockito.lenient;
+import static org.mockito.Mockito.verifyNoInteractions;
 
 @ExtendWith(MockitoExtension.class)
 class StripePaymentProviderClientTest {
@@ -319,6 +320,82 @@ class StripePaymentProviderClientTest {
             assertEquals("pay-abc", result.paymentId());
             assertEquals("pi_123", result.transactionNo());
             assertEquals(BigDecimal.TEN.setScale(2), result.amount());
+        }
+    }
+
+    @Test
+    void resolveConnectedAccountIdReturnsChargesEnabledAccount() {
+        MerchantQueryPort.StripeConnectInfo info = mock(MerchantQueryPort.StripeConnectInfo.class);
+        when(info.chargesEnabled()).thenReturn(true);
+        when(info.stripeAccountId()).thenReturn("acct_seller");
+        when(merchantQueryPort.findStripeConnectInfo("merchant-1")).thenReturn(Optional.of(info));
+
+        assertEquals("acct_seller", client.resolveConnectedAccountId("merchant-1"));
+    }
+
+    @Test
+    void resolveConnectedAccountIdReturnsNullWhenConnectDisabledOrMerchantMissing() {
+        MerchantQueryPort.StripeConnectInfo info = mock(MerchantQueryPort.StripeConnectInfo.class);
+        when(info.chargesEnabled()).thenReturn(false);
+        when(merchantQueryPort.findStripeConnectInfo("merchant-1")).thenReturn(Optional.of(info));
+        when(merchantQueryPort.findStripeConnectInfo("merchant-missing")).thenReturn(Optional.empty());
+
+        assertNull(client.resolveConnectedAccountId("merchant-1"));
+        assertNull(client.resolveConnectedAccountId("merchant-missing"));
+        assertNull(client.resolveConnectedAccountId(null));
+    }
+
+    @Test
+    void authorizeHonorsPreResolvedRoutingWithoutConsultingMerchantConnectInfo() {
+        try (MockedStatic<PaymentIntent> mockedIntent = Mockito.mockStatic(PaymentIntent.class)) {
+            PaymentIntent mockIntent = mock(PaymentIntent.class);
+            when(mockIntent.getId()).thenReturn("pi_platform");
+            when(mockIntent.getStatus()).thenReturn("succeeded");
+            mockedIntent.when(() -> PaymentIntent.create(any(PaymentIntentCreateParams.class),
+                    any(RequestOptions.class))).thenReturn(mockIntent);
+
+            PaymentProviderClient.Authorization auth = client.authorize(
+                    new PaymentProviderClient.AuthorizationRequest(
+                            "pay-1", "order-1", "user-1", "merchant-1", "tok_visa",
+                            BigDecimal.TEN, "USD", "idemp-key", "url", null));
+
+            assertNotNull(auth);
+            assertTrue(auth.captured());
+            assertNull(auth.connectedAccountId());
+            ArgumentCaptor<PaymentIntentCreateParams> captor =
+                    ArgumentCaptor.forClass(PaymentIntentCreateParams.class);
+            mockedIntent.verify(() -> PaymentIntent.create(captor.capture(), any(RequestOptions.class)));
+            assertNull(captor.getValue().getTransferData());
+            assertNull(captor.getValue().getApplicationFeeAmount());
+            verifyNoInteractions(merchantQueryPort);
+        }
+    }
+
+    @Test
+    void resolveConnectedAccountIdForTransactionReadsTransferDestination() {
+        try (MockedStatic<PaymentIntent> mockedIntent = Mockito.mockStatic(PaymentIntent.class)) {
+            PaymentIntent mockIntent = mock(PaymentIntent.class);
+            PaymentIntent.TransferData transferData = mock(PaymentIntent.TransferData.class);
+            when(transferData.getDestination()).thenReturn("acct_legacy");
+            when(mockIntent.getTransferData()).thenReturn(transferData);
+            mockedIntent.when(() -> PaymentIntent.retrieve(eq("pi_legacy"), any(RequestOptions.class)))
+                    .thenReturn(mockIntent);
+
+            assertEquals("acct_legacy", client.resolveConnectedAccountIdForTransaction("pi_legacy"));
+        }
+    }
+
+    @Test
+    void resolveConnectedAccountIdForTransactionReturnsNullWithoutTransferData() {
+        try (MockedStatic<PaymentIntent> mockedIntent = Mockito.mockStatic(PaymentIntent.class)) {
+            PaymentIntent mockIntent = mock(PaymentIntent.class);
+            when(mockIntent.getTransferData()).thenReturn(null);
+            mockedIntent.when(() -> PaymentIntent.retrieve(eq("pi_platform"), any(RequestOptions.class)))
+                    .thenReturn(mockIntent);
+
+            assertNull(client.resolveConnectedAccountIdForTransaction("pi_platform"));
+            assertNull(client.resolveConnectedAccountIdForTransaction(" "));
+            assertNull(client.resolveConnectedAccountIdForTransaction(null));
         }
     }
 }

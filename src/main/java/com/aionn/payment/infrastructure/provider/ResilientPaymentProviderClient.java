@@ -45,6 +45,17 @@ public class ResilientPaymentProviderClient implements PaymentProviderClient {
     }
 
     @Override
+    public String resolveConnectedAccountId(String merchantId) {
+        return delegate.resolveConnectedAccountId(merchantId);
+    }
+
+    @Override
+    public String resolveConnectedAccountIdForTransaction(String transactionNo) {
+        return execute("resolveConnectedAccountForTransaction", true,
+                () -> delegate.resolveConnectedAccountIdForTransaction(transactionNo));
+    }
+
+    @Override
     public Refund refund(RefundRequest request) {
         return execute("refund", false, () -> delegate.refund(request));
     }

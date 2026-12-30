@@ -68,6 +68,12 @@ Flyway `V5.0__init_payment_schema.sql` creates `payment_methods`, `payments`, `p
 
 Integration events published to Kafka through the outbox: `PaymentCapturedIntegrationEvent` (emitted after a successful capture flow, consumed by ordering), `PaymentFailedIntegrationEvent`, and `PaymentRefundedIntegrationEvent`. Consumed events: `OrderApprovedIntegrationEvent`, `OrderCompletedIntegrationEvent`, `PaymentRefundedIntegrationEvent` (settlement), and `ShipmentRegisteredIntegrationEvent` (COD reconciliation).
 
+### Stripe Connect settlement rollout (V5.2)
+
+Payments now persist their Stripe Connect destination account (`payments.connected_account_id`) before the PaymentIntent is authorized, so capture webhooks and settlement cannot race initiation and classify a destination charge as an internal `SALE`.
+
+Payments captured before V5.2 have `connected_account_id = NULL`. `SettlementService` classifies such legacy Stripe payments by reading `transfer_data.destination` from the PaymentIntent at approval time; if Stripe cannot be reached the settlement event fails and is retried instead of crediting the internal balance. For rollout safety, drain pending `OrderApproved` events and/or backfill `payments.connected_account_id` from each legacy PaymentIntent's `transfer_data.destination` before enabling settlement for legacy payments. Correcting any duplicate internal `SALE` credits already recorded is a separate remediation task.
+
 ## Background jobs
 
 Scheduled jobs use ShedLock so only one instance runs each task:

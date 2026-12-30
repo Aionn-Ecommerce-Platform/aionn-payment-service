@@ -88,24 +88,19 @@ public class StripePaymentProviderClient implements PaymentProviderClient {
                     .putMetadata("userId", request.userId())
                     .putMetadata(PAYMENT_ID_KEY, request.paymentId());
 
-            String connectedAccountId = null;
-            if (request.merchantId() != null) {
-                var connectInfo = merchantQueryPort.findStripeConnectInfo(request.merchantId())
-                        .filter(info -> info.chargesEnabled())
-                        .filter(info -> info.stripeAccountId() != null && !info.stripeAccountId().isBlank());
-                if (connectInfo.isPresent()) {
-                    var info = connectInfo.get();
-                    BigDecimal rate = platformCommissionQueryPort.getPlatformCommissionRate();
-                    long fee = toMinorUnits(
-                            request.amount().multiply(rate).setScale(2, RoundingMode.HALF_UP),
-                            request.currency());
-                    params.setApplicationFeeAmount(fee);
-                    params.setTransferData(
-                            PaymentIntentCreateParams.TransferData.builder()
-                                    .setDestination(info.stripeAccountId())
-                                    .build());
-                    connectedAccountId = info.stripeAccountId();
-                }
+            String connectedAccountId = request.connectedAccountResolved()
+                    ? request.connectedAccountId()
+                    : resolveConnectedAccountId(request.merchantId());
+            if (connectedAccountId != null && !connectedAccountId.isBlank()) {
+                BigDecimal rate = platformCommissionQueryPort.getPlatformCommissionRate();
+                long fee = toMinorUnits(
+                        request.amount().multiply(rate).setScale(2, RoundingMode.HALF_UP),
+                        request.currency());
+                params.setApplicationFeeAmount(fee);
+                params.setTransferData(
+                        PaymentIntentCreateParams.TransferData.builder()
+                                .setDestination(connectedAccountId)
+                                .build());
             }
             if (request.paymentMethodToken() != null && !request.paymentMethodToken().isBlank()) {
                 String token = request.paymentMethodToken();
@@ -169,6 +164,38 @@ public class StripePaymentProviderClient implements PaymentProviderClient {
             return new Authorization(false, null, null,
                     ex.getCode() == null ? "STRIPE_ERROR" : "STRIPE_" + ex.getCode().toUpperCase(),
                     ex.getMessage());
+        }
+    }
+
+    @Override
+    public String resolveConnectedAccountId(String merchantId) {
+        if (merchantId == null) {
+            return null;
+        }
+        return merchantQueryPort.findStripeConnectInfo(merchantId)
+                .filter(info -> info.chargesEnabled())
+                .map(MerchantQueryPort.StripeConnectInfo::stripeAccountId)
+                .filter(accountId -> accountId != null && !accountId.isBlank())
+                .orElse(null);
+    }
+
+    @Override
+    public String resolveConnectedAccountIdForTransaction(String transactionNo) {
+        if (transactionNo == null || transactionNo.isBlank()) {
+            return null;
+        }
+        try {
+            PaymentIntent intent = PaymentIntent.retrieve(transactionNo,
+                    RequestOptions.builder().setApiKey(properties.apiKey()).build());
+            if (intent.getTransferData() == null) {
+                return null;
+            }
+            String destination = intent.getTransferData().getDestination();
+            return destination == null || destination.isBlank() ? null : destination;
+        } catch (StripeException ex) {
+            log.warn("Stripe payment destination lookup failed for {}: {}", transactionNo, ex.getMessage());
+            throw new PaymentException(PaymentErrorCode.PAYMENT_GATEWAY_ERROR,
+                    "Stripe payment destination lookup failed: " + ex.getMessage());
         }
     }
 

@@ -4,6 +4,8 @@ import java.util.List;
 
 import com.aionn.payment.application.port.out.MerchantBalancePersistencePort;
 import com.aionn.payment.application.port.out.PaymentPersistencePort;
+import com.aionn.payment.application.port.out.PaymentProviderClient;
+import com.aionn.payment.application.port.out.PaymentProviderRouter;
 import com.aionn.payment.application.port.out.SettlementLedgerPersistencePort;
 import com.aionn.payment.domain.model.MerchantBalance;
 import com.aionn.payment.domain.model.Payment;
@@ -27,6 +29,7 @@ import java.util.Optional;
 import static com.aionn.sharedkernel.testing.fixture.TestClocks.FIXED;
 import static org.junit.jupiter.api.Assertions.assertDoesNotThrow;
 import static org.junit.jupiter.api.Assertions.assertEquals;
+import static org.junit.jupiter.api.Assertions.assertThrows;
 import static org.mockito.ArgumentMatchers.any;
 import static org.mockito.Mockito.*;
 
@@ -43,6 +46,10 @@ class SettlementServiceTest {
     private PlatformCommissionQueryPort platformCommissionQueryPort;
     @Mock
     private PaymentPersistencePort paymentPersistencePort;
+    @Mock
+    private PaymentProviderRouter providerRouter;
+    @Mock
+    private PaymentProviderClient providerClient;
 
     private Clock clock;
     private SettlementService service;
@@ -53,7 +60,7 @@ class SettlementServiceTest {
         lenient().when(platformCommissionQueryPort.getPlatformCommissionRate())
                 .thenReturn(new BigDecimal("0.0500"));
         service = new SettlementService(balanceRepo, ledgerRepo, orderQueryPort,
-                platformCommissionQueryPort, paymentPersistencePort, clock);
+                platformCommissionQueryPort, paymentPersistencePort, providerRouter, clock);
     }
 
     private Payment payment(String paymentId, String connectedAccountId) {
@@ -402,6 +409,70 @@ class SettlementServiceTest {
         assertEquals(0, entry.getPendingDelta().compareTo(BigDecimal.ZERO));
         assertEquals(0, entry.getAvailableDelta().compareTo(BigDecimal.ZERO));
         assertEquals(0, entry.getReceivableDelta().compareTo(BigDecimal.ZERO));
+        assertEquals("Stripe Connect refund funded by platform balance; transfer not reversed on connected account",
+                entry.getNote());
+    }
+
+    @Test
+    void legacyConnectPaymentWithoutStoredAccountIsClassifiedByStripeDestination() {
+        OrderQueryPort.OrderSummary summary = new OrderQueryPort.OrderSummary(
+                "order-1", "user-1", "merch-1", BigDecimal.valueOf(100), "VND");
+        when(orderQueryPort.findOrderSummary("order-1")).thenReturn(Optional.of(summary));
+        Payment legacy = payment("pay-legacy", null);
+        legacy.recordTransactionNo("pi_legacy", clock.instant());
+        when(paymentPersistencePort.findById("pay-legacy")).thenReturn(Optional.of(legacy));
+        when(providerRouter.route(PaymentGatewayKind.STRIPE)).thenReturn(providerClient);
+        when(providerClient.resolveConnectedAccountIdForTransaction("pi_legacy")).thenReturn("acct_legacy");
+
+        service.onOrderApproved("order-1", "pay-legacy");
+
+        verifyNoInteractions(balanceRepo);
+        ArgumentCaptor<SettlementLedgerEntry> captor =
+                ArgumentCaptor.forClass(SettlementLedgerEntry.class);
+        verify(ledgerRepo).save(captor.capture());
+        assertEquals(SettlementLedgerEntry.SettlementKind.CONNECT_SALE, captor.getValue().getKind());
+        assertEquals(0, captor.getValue().getPendingDelta().compareTo(BigDecimal.ZERO));
+    }
+
+    @Test
+    void legacyStripePaymentWithoutTransferDestinationStillCreditsPendingBalance() {
+        OrderQueryPort.OrderSummary summary = new OrderQueryPort.OrderSummary(
+                "order-1", "user-1", "merch-1", BigDecimal.valueOf(100), "VND");
+        when(orderQueryPort.findOrderSummary("order-1")).thenReturn(Optional.of(summary));
+        Payment legacy = payment("pay-legacy-platform", null);
+        legacy.recordTransactionNo("pi_platform", clock.instant());
+        when(paymentPersistencePort.findById("pay-legacy-platform")).thenReturn(Optional.of(legacy));
+        when(providerRouter.route(PaymentGatewayKind.STRIPE)).thenReturn(providerClient);
+        when(providerClient.resolveConnectedAccountIdForTransaction("pi_platform")).thenReturn(null);
+        MerchantBalance balance = MerchantBalance.empty("merch-1", "VND", clock.instant());
+        when(balanceRepo.createIfAbsentAndLock("merch-1", "VND", clock.instant())).thenReturn(balance);
+
+        service.onOrderApproved("order-1", "pay-legacy-platform");
+
+        assertEquals(0, balance.getPending().compareTo(BigDecimal.valueOf(95)));
+        ArgumentCaptor<SettlementLedgerEntry> captor =
+                ArgumentCaptor.forClass(SettlementLedgerEntry.class);
+        verify(ledgerRepo).save(captor.capture());
+        assertEquals(SettlementLedgerEntry.SettlementKind.SALE, captor.getValue().getKind());
+    }
+
+    @Test
+    void legacyConnectDestinationLookupFailurePropagatesInsteadOfCreditingBalance() {
+        OrderQueryPort.OrderSummary summary = new OrderQueryPort.OrderSummary(
+                "order-1", "user-1", "merch-1", BigDecimal.valueOf(100), "VND");
+        when(orderQueryPort.findOrderSummary("order-1")).thenReturn(Optional.of(summary));
+        Payment legacy = payment("pay-legacy-fail", null);
+        legacy.recordTransactionNo("pi_legacy_fail", clock.instant());
+        when(paymentPersistencePort.findById("pay-legacy-fail")).thenReturn(Optional.of(legacy));
+        when(providerRouter.route(PaymentGatewayKind.STRIPE)).thenReturn(providerClient);
+        when(providerClient.resolveConnectedAccountIdForTransaction("pi_legacy_fail"))
+                .thenThrow(new RuntimeException("Stripe unavailable"));
+
+        assertThrows(RuntimeException.class,
+                () -> service.onOrderApproved("order-1", "pay-legacy-fail"));
+
+        verifyNoInteractions(balanceRepo);
+        verify(ledgerRepo, never()).save(any());
     }
 
     @Test

@@ -30,6 +30,7 @@ import org.junit.jupiter.api.BeforeEach;
 import org.junit.jupiter.api.Test;
 import org.junit.jupiter.api.extension.ExtendWith;
 import org.mockito.ArgumentCaptor;
+import org.mockito.InOrder;
 import org.mockito.Mock;
 import org.mockito.junit.jupiter.MockitoExtension;
 import org.springframework.transaction.support.TransactionCallback;
@@ -48,6 +49,7 @@ import static org.mockito.ArgumentMatchers.any;
 import static org.mockito.ArgumentMatchers.anyCollection;
 import static org.mockito.ArgumentMatchers.anyString;
 import static org.mockito.ArgumentMatchers.eq;
+import static org.mockito.Mockito.inOrder;
 import static org.mockito.Mockito.never;
 import static org.mockito.Mockito.lenient;
 import static org.mockito.Mockito.verify;
@@ -503,6 +505,10 @@ class PaymentServiceTest {
                                 PaymentGatewayKind.STRIPE, "idem-connect-captured", fixedInstant);
                 when(paymentPersistencePort.findById(any())).thenReturn(Optional.of(payment));
                 when(paymentPersistencePort.lockById(any())).thenReturn(Optional.of(payment));
+                when(transactionLedgerPersistencePort.save(any())).thenAnswer(invocation -> {
+                        assertThat(payment.getConnectedAccountId()).isEqualTo("acct_seller");
+                        return invocation.getArgument(0);
+                });
 
                 PaymentInitiation result = service.initiate(new InitiatePaymentCommand(
                                 "o-connect", "u1", null, PaymentGatewayKind.STRIPE, "idem-connect-captured"));
@@ -513,6 +519,85 @@ class PaymentServiceTest {
                 verify(paymentPersistencePort, org.mockito.Mockito.atLeastOnce()).save(saved.capture());
                 assertThat(saved.getAllValues())
                                 .anyMatch(p -> "acct_seller".equals(p.getConnectedAccountId()));
+        }
+
+        @Test
+        void initiatePersistsResolvedConnectAccountBeforeAuthorizationUsesIt() {
+                when(paymentPersistencePort.findByIdempotencyKey("idem-connect-pre"))
+                                .thenReturn(Optional.empty());
+                java.util.concurrent.atomic.AtomicReference<Payment> persisted =
+                                new java.util.concurrent.atomic.AtomicReference<>();
+                when(paymentPersistencePort.save(any(Payment.class))).thenAnswer(invocation -> {
+                        Payment payment = invocation.getArgument(0);
+                        persisted.set(payment);
+                        return payment;
+                });
+                when(paymentPersistencePort.lockById(anyString()))
+                                .thenAnswer(invocation -> Optional.ofNullable(persisted.get()));
+                when(providerRouter.route(PaymentGatewayKind.STRIPE)).thenReturn(providerClient);
+                when(orderQueryPort.findOrderSummary("o-connect-pre")).thenReturn(Optional.of(
+                                orderSummary("o-connect-pre", "u1", new BigDecimal("100"), "VND")));
+                when(providerClient.resolveConnectedAccountId("merchant-1")).thenReturn("acct_seller");
+                when(providerClient.authorize(any())).thenReturn(new PaymentProviderClient.Authorization(
+                                false, "pi_connect_pre", "https://stripe.example/3ds",
+                                null, null, "secret", "acct_seller"));
+
+                PaymentInitiation result = service.initiate(new InitiatePaymentCommand(
+                                "o-connect-pre", "u1", null, PaymentGatewayKind.STRIPE,
+                                "idem-connect-pre"));
+
+                assertThat(result.payment().getConnectedAccountId()).isEqualTo("acct_seller");
+                InOrder order = inOrder(paymentPersistencePort, providerClient);
+                order.verify(paymentPersistencePort).save(org.mockito.ArgumentMatchers.argThat(
+                                p -> "acct_seller".equals(p.getConnectedAccountId())));
+                order.verify(providerClient).authorize(org.mockito.ArgumentMatchers.argThat(
+                                request -> request.connectedAccountResolved()
+                                                && "acct_seller".equals(request.connectedAccountId())));
+        }
+
+        @Test
+        void initiateRecordsConnectAccountBeforeWebhookCanConfirmDuringAuthorize() {
+                when(paymentPersistencePort.findByIdempotencyKey("idem-connect-race"))
+                                .thenReturn(Optional.empty());
+                java.util.concurrent.atomic.AtomicReference<Payment> persisted =
+                                new java.util.concurrent.atomic.AtomicReference<>();
+                when(paymentPersistencePort.save(any(Payment.class))).thenAnswer(invocation -> {
+                        Payment payment = invocation.getArgument(0);
+                        persisted.set(payment);
+                        return payment;
+                });
+                when(paymentPersistencePort.findById(anyString()))
+                                .thenAnswer(invocation -> Optional.ofNullable(persisted.get()));
+                when(paymentPersistencePort.lockById(anyString()))
+                                .thenAnswer(invocation -> Optional.ofNullable(persisted.get()));
+                when(providerRouter.route(PaymentGatewayKind.STRIPE)).thenReturn(providerClient);
+                when(orderQueryPort.findOrderSummary("o-connect-race")).thenReturn(Optional.of(
+                                orderSummary("o-connect-race", "u1", new BigDecimal("100"), "VND")));
+                when(providerClient.resolveConnectedAccountId("merchant-1")).thenReturn("acct_seller");
+                when(transactionLedgerPersistencePort.save(any())).thenAnswer(invocation -> {
+                        assertThat(persisted.get().getConnectedAccountId()).isEqualTo("acct_seller");
+                        return invocation.getArgument(0);
+                });
+                java.util.concurrent.atomic.AtomicReference<String> accountAtWebhook =
+                                new java.util.concurrent.atomic.AtomicReference<>();
+                when(providerClient.authorize(any())).thenAnswer(invocation -> {
+                        Payment inFlight = persisted.get();
+                        accountAtWebhook.set(inFlight.getConnectedAccountId());
+                        // Simulate the Stripe capture webhook arriving while authorize() is still in flight.
+                        service.confirm(new ConfirmPaymentCommand(
+                                        inFlight.getPaymentId(), "txn-connect-race",
+                                        new BigDecimal("100"), "VND"));
+                        return new PaymentProviderClient.Authorization(
+                                        true, "txn-connect-race", null, null, null, null, "acct_seller");
+                });
+
+                PaymentInitiation result = service.initiate(new InitiatePaymentCommand(
+                                "o-connect-race", "u1", null, PaymentGatewayKind.STRIPE,
+                                "idem-connect-race"));
+
+                assertThat(accountAtWebhook.get()).isEqualTo("acct_seller");
+                assertThat(result.payment().getStatus()).isEqualTo(PaymentStatus.PAID);
+                assertThat(result.payment().getConnectedAccountId()).isEqualTo("acct_seller");
         }
 
         @Test
@@ -529,6 +614,7 @@ class PaymentServiceTest {
                 when(providerRouter.route(PaymentGatewayKind.STRIPE)).thenReturn(providerClient);
                 when(orderQueryPort.findOrderSummary("o-connect-async")).thenReturn(Optional.of(
                                 orderSummary("o-connect-async", "u1", new BigDecimal("100"), "VND")));
+                when(providerClient.resolveConnectedAccountId("merchant-1")).thenReturn("acct_seller");
                 when(providerClient.authorize(any())).thenReturn(new PaymentProviderClient.Authorization(
                                 false, "pi_connect_async", "https://stripe.example/3ds",
                                 null, null, "secret", "acct_seller"));
@@ -543,6 +629,11 @@ class PaymentServiceTest {
                 assertThat(result.payment().getConnectedAccountId()).isEqualTo("acct_seller");
                 assertThat(result.payment().getTransactionNo()).isEqualTo("pi_connect_async");
                 assertThat(result.redirectUrl()).isEqualTo("https://stripe.example/3ds");
+                ArgumentCaptor<PaymentProviderClient.AuthorizationRequest> request =
+                                ArgumentCaptor.forClass(PaymentProviderClient.AuthorizationRequest.class);
+                verify(providerClient).authorize(request.capture());
+                assertThat(request.getValue().connectedAccountId()).isEqualTo("acct_seller");
+                assertThat(request.getValue().connectedAccountResolved()).isTrue();
         }
 
         @Test
@@ -793,6 +884,27 @@ class PaymentServiceTest {
                                 .extracting("errorCode")
                                 .isEqualTo(PaymentErrorCode.INVALID_ARGUMENT.getCode());
                 verify(paymentPersistencePort, never()).save(any());
+        }
+
+        @Test
+        void initiateGroupPaymentRejectsMixedMerchants() {
+                when(paymentPersistencePort.findByIdempotencyKey("idem-group-mixed-merchant"))
+                                .thenReturn(Optional.empty());
+                when(orderQueryPort.findOrderSummary("o1")).thenReturn(Optional.of(
+                                new OrderQueryPort.OrderSummary("o1", "u1", "merchant-1",
+                                                new BigDecimal("100"), "VND")));
+                when(orderQueryPort.findOrderSummary("o2")).thenReturn(Optional.of(
+                                new OrderQueryPort.OrderSummary("o2", "u1", "merchant-2",
+                                                new BigDecimal("200"), "VND")));
+
+                assertThatThrownBy(() -> service.initiate(new InitiatePaymentCommand(
+                                "group-1", "u1", null, PaymentGatewayKind.STRIPE,
+                                "idem-group-mixed-merchant", List.of("o1", "o2"), "group-1")))
+                                .isInstanceOf(PaymentException.class)
+                                .extracting("errorCode")
+                                .isEqualTo(PaymentErrorCode.INVALID_ARGUMENT.getCode());
+                verify(paymentPersistencePort, never()).save(any());
+                verify(providerRouter, never()).route(any());
         }
 
         @Test

@@ -2,15 +2,19 @@ package com.aionn.payment.application.service;
 
 import com.aionn.payment.application.port.out.MerchantBalancePersistencePort;
 import com.aionn.payment.application.port.out.PaymentPersistencePort;
+import com.aionn.payment.application.port.out.PaymentProviderRouter;
 import com.aionn.payment.application.port.out.SettlementLedgerPersistencePort;
 import com.aionn.payment.domain.model.MerchantBalance;
+import com.aionn.payment.domain.model.Payment;
 import com.aionn.payment.domain.model.SettlementLedgerEntry;
 import com.aionn.payment.domain.model.SettlementLedgerEntry.SettlementKind;
+import com.aionn.payment.domain.valueobject.PaymentGatewayKind;
 import com.aionn.sharedkernel.domain.vo.Money;
 import com.aionn.contracts.port.catalog.PlatformCommissionQueryPort;
 import com.aionn.contracts.port.ordering.OrderQueryPort;
 import com.aionn.sharedkernel.util.Sha256Hasher;
 import lombok.extern.slf4j.Slf4j;
+import org.springframework.beans.factory.ObjectProvider;
 import org.springframework.beans.factory.annotation.Autowired;
 import org.springframework.stereotype.Service;
 import org.springframework.transaction.annotation.Transactional;
@@ -31,6 +35,7 @@ public class SettlementService {
     private final OrderQueryPort orderQueryPort;
     private final PlatformCommissionQueryPort platformCommissionQueryPort;
     private final PaymentPersistencePort paymentPersistencePort;
+    private final PaymentProviderRouter providerRouter;
     private final Clock clock;
 
     public SettlementService(MerchantBalancePersistencePort balanceRepo,
@@ -38,7 +43,18 @@ public class SettlementService {
             OrderQueryPort orderQueryPort,
             PlatformCommissionQueryPort platformCommissionQueryPort,
             Clock clock) {
-        this(balanceRepo, ledgerRepo, orderQueryPort, platformCommissionQueryPort, null, clock);
+        this(balanceRepo, ledgerRepo, orderQueryPort, platformCommissionQueryPort,
+                (PaymentPersistencePort) null, (PaymentProviderRouter) null, clock);
+    }
+
+    public SettlementService(MerchantBalancePersistencePort balanceRepo,
+            SettlementLedgerPersistencePort ledgerRepo,
+            OrderQueryPort orderQueryPort,
+            PlatformCommissionQueryPort platformCommissionQueryPort,
+            PaymentPersistencePort paymentPersistencePort,
+            Clock clock) {
+        this(balanceRepo, ledgerRepo, orderQueryPort, platformCommissionQueryPort,
+                paymentPersistencePort, (PaymentProviderRouter) null, clock);
     }
 
     @Autowired
@@ -47,12 +63,25 @@ public class SettlementService {
             OrderQueryPort orderQueryPort,
             PlatformCommissionQueryPort platformCommissionQueryPort,
             PaymentPersistencePort paymentPersistencePort,
+            ObjectProvider<PaymentProviderRouter> providerRouterProvider,
+            Clock clock) {
+        this(balanceRepo, ledgerRepo, orderQueryPort, platformCommissionQueryPort,
+                paymentPersistencePort, providerRouterProvider.getIfAvailable(), clock);
+    }
+
+    public SettlementService(MerchantBalancePersistencePort balanceRepo,
+            SettlementLedgerPersistencePort ledgerRepo,
+            OrderQueryPort orderQueryPort,
+            PlatformCommissionQueryPort platformCommissionQueryPort,
+            PaymentPersistencePort paymentPersistencePort,
+            PaymentProviderRouter providerRouter,
             Clock clock) {
         this.balanceRepo = balanceRepo;
         this.ledgerRepo = ledgerRepo;
         this.orderQueryPort = orderQueryPort;
         this.platformCommissionQueryPort = platformCommissionQueryPort;
         this.paymentPersistencePort = paymentPersistencePort;
+        this.providerRouter = providerRouter;
         this.clock = clock;
     }
 
@@ -217,15 +246,19 @@ public class SettlementService {
         BigDecimal netDeduct = netRefundDeduction(sale, SettlementKind.CONNECT_REFUND, entries,
                 refundAmount, currency);
         if (netDeduct.signum() <= 0) return;
-        // The refund is reversed on the seller's connected Stripe account, so no
-        // internal pending/available/receivable balance is affected. Keep an audit
-        // entry with zero deltas so the ledger remains a complete trail.
+        // Stripe destination-charge refunds do not reverse the transfer: the
+        // platform balance funds the refund and the seller's connected Stripe
+        // account keeps the transferred funds. No internal pending/available/
+        // receivable balance is affected, so keep an audit entry with zero deltas
+        // so the ledger remains a complete trail.
         ledgerRepo.save(new SettlementLedgerEntry(
                 effectId,
                 sale.getMerchantId(), orderId, paymentId, null,
                 SettlementKind.CONNECT_REFUND, refundAmount, BigDecimal.ZERO, netDeduct.negate(),
                 BigDecimal.ZERO, BigDecimal.ZERO, BigDecimal.ZERO,
-                currency, "Stripe Connect payment refunded", clock.instant()));
+                currency,
+                "Stripe Connect refund funded by platform balance; transfer not reversed on connected account",
+                clock.instant()));
     }
 
     private static BigDecimal netRefundDeduction(SettlementLedgerEntry sale, SettlementKind refundKind,
@@ -249,9 +282,27 @@ public class SettlementService {
         if (paymentId == null || paymentId.isBlank() || paymentPersistencePort == null) {
             return false;
         }
-        return paymentPersistencePort.findById(paymentId)
-                .map(com.aionn.payment.domain.model.Payment::isSettledToConnectedAccount)
-                .orElse(false);
+        Payment payment = paymentPersistencePort.findById(paymentId).orElse(null);
+        if (payment == null) {
+            return false;
+        }
+        if (payment.isSettledToConnectedAccount()) {
+            return true;
+        }
+        // Payments captured before V5.2 may have no persisted connected_account_id.
+        // Ask Stripe for the PaymentIntent destination so a legacy destination charge
+        // is still classified as CONNECT_SALE instead of crediting the internal balance.
+        // A lookup failure propagates so the approval event is retried rather than
+        // silently recorded as an internal SALE.
+        if (payment.getGateway() == PaymentGatewayKind.STRIPE
+                && providerRouter != null
+                && payment.getTransactionNo() != null
+                && !payment.getTransactionNo().isBlank()) {
+            String destination = providerRouter.route(PaymentGatewayKind.STRIPE)
+                    .resolveConnectedAccountIdForTransaction(payment.getTransactionNo());
+            return destination != null && !destination.isBlank();
+        }
+        return false;
     }
 
     private MerchantBalance loadOrCreate(String merchantId, String currency, Instant now) {

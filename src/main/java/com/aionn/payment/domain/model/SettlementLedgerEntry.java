@@ -60,8 +60,9 @@ public class SettlementLedgerEntry {
         PAYOUT_DEBIT,
         PAYOUT_REVERSAL,
         BALANCE_BASELINE,
-        // Sale/refund settled directly on the seller's Stripe Connect account. Audit-only:
-        // these entries never change pending, available or receivable balances.
+        // Sale settled directly on the seller's Stripe Connect account, and refunds for
+        // those sales (funded by the platform balance without reversing the transfer).
+        // Audit-only: these entries never change pending, available or receivable balances.
         CONNECT_SALE,
         CONNECT_REFUND
     }
