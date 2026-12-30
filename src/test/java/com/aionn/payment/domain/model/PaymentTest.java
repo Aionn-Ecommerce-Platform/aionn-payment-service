@@ -87,6 +87,21 @@ class PaymentTest {
     }
 
     @Test
+    void recordConnectedAccountStoresDestinationAndIgnoresBlank() {
+        Payment p = newPayment();
+        assertThat(p.getConnectedAccountId()).isNull();
+        assertThat(p.isSettledToConnectedAccount()).isFalse();
+
+        p.recordConnectedAccount("  ", FIXED_NOW);
+        assertThat(p.getConnectedAccountId()).isNull();
+
+        p.recordConnectedAccount(" acct_seller ", FIXED_NOW.plusSeconds(1));
+        assertThat(p.getConnectedAccountId()).isEqualTo("acct_seller");
+        assertThat(p.isSettledToConnectedAccount()).isTrue();
+        assertThat(p.getUpdatedAt()).isEqualTo(FIXED_NOW.plusSeconds(1));
+    }
+
+    @Test
     void markFailedTransitionsToFailed() {
         Payment p = newPayment();
 

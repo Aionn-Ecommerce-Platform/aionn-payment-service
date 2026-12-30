@@ -61,6 +61,9 @@ public class PaymentEntity {
     @Column(name = "transaction_no", length = 100)
     private String transactionNo;
 
+    @Column(name = "connected_account_id", length = 100)
+    private String connectedAccountId;
+
     @Column(name = "invoice_url", columnDefinition = "TEXT")
     private String invoiceUrl;
 

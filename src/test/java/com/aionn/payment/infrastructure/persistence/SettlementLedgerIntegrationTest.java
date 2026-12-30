@@ -2,10 +2,17 @@ package com.aionn.payment.infrastructure.persistence;
 
 import com.aionn.contracts.port.catalog.PlatformCommissionQueryPort;
 import com.aionn.contracts.port.ordering.OrderQueryPort;
+import com.aionn.payment.application.port.out.PaymentPersistencePort;
 import com.aionn.payment.application.service.SettlementService;
 import com.aionn.payment.domain.model.MerchantBalance;
+import com.aionn.payment.domain.model.Payment;
+import com.aionn.payment.domain.valueobject.PaymentGatewayKind;
+import com.aionn.payment.infrastructure.persistence.adapter.payment.PaymentPersistenceAdapter;
 import com.aionn.payment.infrastructure.persistence.adapter.settlement.MerchantBalancePersistenceAdapter;
 import com.aionn.payment.infrastructure.persistence.adapter.settlement.SettlementLedgerPersistenceAdapter;
+import com.aionn.payment.infrastructure.persistence.mapper.PaymentDomainMapper;
+import com.aionn.sharedkernel.domain.vo.Money;
+import jakarta.persistence.EntityManager;
 import org.junit.jupiter.api.BeforeEach;
 import org.junit.jupiter.api.Test;
 import org.springframework.beans.factory.annotation.Autowired;
@@ -46,6 +53,8 @@ import static org.mockito.Mockito.when;
 @Import({
         SettlementLedgerPersistenceAdapter.class,
         MerchantBalancePersistenceAdapter.class,
+        PaymentPersistenceAdapter.class,
+        PaymentDomainMapper.class,
         SettlementService.class,
         SettlementLedgerIntegrationTest.TestConfig.class
 })
@@ -94,6 +103,10 @@ class SettlementLedgerIntegrationTest {
     @Autowired
     private MerchantBalancePersistenceAdapter balanceAdapter;
     @Autowired
+    private PaymentPersistencePort paymentPersistencePort;
+    @Autowired
+    private EntityManager entityManager;
+    @Autowired
     private JdbcTemplate jdbcTemplate;
     @Autowired
     private OrderQueryPort orderQueryPort;
@@ -108,7 +121,7 @@ class SettlementLedgerIntegrationTest {
     void clean() {
         // Ledger rows are immutable (BEFORE UPDATE/DELETE triggers); TRUNCATE resets the test
         // database between test cases without firing row-level triggers.
-        jdbcTemplate.execute("TRUNCATE TABLE transaction_ledgers, settlement_ledger, merchant_balances");
+        jdbcTemplate.execute("TRUNCATE TABLE transaction_ledgers, settlement_ledger, merchant_balances, payments");
     }
 
     private void order(String orderId, String paymentMethodId) {
@@ -208,6 +221,73 @@ class SettlementLedgerIntegrationTest {
         assertThat(jdbcTemplate.queryForObject(
                 "SELECT SUM(net) FROM settlement_ledger WHERE merchant_id = 'merch-1'", BigDecimal.class))
                 .isEqualByComparingTo("0.00");
+    }
+
+    @Test
+    void stripeConnectPaymentDoesNotCreditInternalBalanceAndKeepsAuditTrail() {
+        order("order-connect", "SAVED_CARD");
+        Payment payment = Payment.initiate("pay-connect", "order-connect", "user-1", null,
+                Money.of(new BigDecimal("100.00"), "VND"), PaymentGatewayKind.STRIPE,
+                "idem-connect", NOW);
+        payment.recordConnectedAccount("acct_seller", NOW);
+        paymentPersistencePort.save(payment);
+
+        settlementService.onOrderApproved("order-connect", "pay-connect");
+        settlementService.onOrderApproved("order-connect", "pay-connect");
+        entityManager.flush();
+        assertThat(balanceAdapter.find(MERCHANT, "VND")).isEmpty();
+        assertThat(jdbcTemplate.queryForObject(
+                "SELECT COUNT(*) FROM settlement_ledger WHERE order_id = 'order-connect'", Integer.class))
+                .isEqualTo(1);
+        assertThat(jdbcTemplate.queryForObject(
+                "SELECT kind FROM settlement_ledger WHERE order_id = 'order-connect'", String.class))
+                .isEqualTo("CONNECT_SALE");
+        assertThat(jdbcTemplate.queryForObject(
+                "SELECT pending_delta + available_delta + receivable_delta FROM settlement_ledger "
+                        + "WHERE order_id = 'order-connect'",
+                BigDecimal.class)).isEqualByComparingTo("0");
+
+        settlementService.onOrderCompleted("order-connect");
+        entityManager.flush();
+        assertThat(balanceAdapter.find(MERCHANT, "VND")).isEmpty();
+        assertThat(jdbcTemplate.queryForObject(
+                "SELECT COUNT(*) FROM settlement_ledger WHERE order_id = 'order-connect'", Integer.class))
+                .isEqualTo(1);
+
+        settlementService.onPaymentRefunded("order-connect", "pay-connect", "refund-connect-1",
+                new BigDecimal("20.00"), "VND");
+        settlementService.onPaymentRefunded("order-connect", "pay-connect", "refund-connect-1",
+                new BigDecimal("20.00"), "VND");
+        settlementService.onPaymentRefunded("order-connect", "pay-connect", "refund-connect-2",
+                new BigDecimal("80.00"), "VND");
+        entityManager.flush();
+        assertThat(balanceAdapter.find(MERCHANT, "VND")).isEmpty();
+        assertThat(jdbcTemplate.queryForObject(
+                "SELECT COUNT(*) FROM settlement_ledger WHERE order_id = 'order-connect'", Integer.class))
+                .isEqualTo(3);
+        assertThat(jdbcTemplate.queryForObject(
+                "SELECT COALESCE(SUM(pending_delta), 0) FROM settlement_ledger WHERE order_id = 'order-connect'",
+                BigDecimal.class)).isEqualByComparingTo("0");
+        assertThat(jdbcTemplate.queryForObject(
+                "SELECT COALESCE(SUM(available_delta), 0) FROM settlement_ledger WHERE order_id = 'order-connect'",
+                BigDecimal.class)).isEqualByComparingTo("0");
+        assertThat(jdbcTemplate.queryForObject(
+                "SELECT COALESCE(SUM(receivable_delta), 0) FROM settlement_ledger WHERE order_id = 'order-connect'",
+                BigDecimal.class)).isEqualByComparingTo("0");
+        assertThat(jdbcTemplate.queryForObject(
+                "SELECT COALESCE(SUM(net), 0) FROM settlement_ledger WHERE order_id = 'order-connect'",
+                BigDecimal.class)).isEqualByComparingTo("0");
+        assertThat(balanceAdapter.findReconciliationMismatches()).isEmpty();
+    }
+
+    @Test
+    void connectLedgerKindsRejectNonZeroBalanceDeltas() {
+        assertThatThrownBy(() -> jdbcTemplate.update("""
+                INSERT INTO settlement_ledger
+                    (entry_id, merchant_id, kind, gross, net, pending_delta, currency)
+                VALUES ('entry-connect-bad', 'merch-1', 'CONNECT_SALE', 100.00, 90.00, 90.00, 'VND')
+                """))
+                .isInstanceOf(DataAccessException.class);
     }
 
     @Test

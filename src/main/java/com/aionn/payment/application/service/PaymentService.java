@@ -39,6 +39,7 @@ import java.time.Clock;
 import java.time.Instant;
 import java.math.BigDecimal;
 import java.util.List;
+import java.util.Objects;
 import java.util.function.Supplier;
 
 @Slf4j
@@ -111,6 +112,10 @@ public class PaymentService {
                 .map(OrderQueryPort.OrderSummary::totalAmount)
                 .reduce(BigDecimal.ZERO, BigDecimal::add);
         String merchantId = orders.get(0).merchantId();
+        if (orders.stream().anyMatch(order -> !Objects.equals(order.merchantId(), merchantId))) {
+            throw new PaymentException(PaymentErrorCode.INVALID_ARGUMENT,
+                    "All orders in a payment group must belong to the same merchant");
+        }
 
         // A new idempotency key must not create a second charge for an order that
         // is already paid; return the successful payment instead.
@@ -164,15 +169,42 @@ public class PaymentService {
         }
 
         PaymentProviderClient client = providerRouter.route(command.gateway());
+        // Resolve and persist the Connect destination before authorizing. A successful
+        // payment webhook can arrive as soon as Stripe creates the PaymentIntent, so
+        // recording the account only after authorize() leaves a window where settlement
+        // could misclassify a destination charge as an internal SALE.
+        String connectedAccountId = client.resolveConnectedAccountId(merchantId);
+        if (hasText(connectedAccountId)) {
+            String savedPaymentId = saved.getPaymentId();
+            saved = inTransaction(() -> {
+                Payment locked = paymentPersistencePort.lockById(savedPaymentId)
+                        .orElseThrow(() -> new PaymentException(
+                                PaymentErrorCode.PAYMENT_NOT_FOUND));
+                locked.recordConnectedAccount(connectedAccountId, clock.instant());
+                return paymentPersistencePort.save(locked);
+            });
+        }
         PaymentProviderClient.AuthorizationRequest authorizationRequest = new PaymentProviderClient.AuthorizationRequest(
                 saved.getPaymentId(), effectiveOrderId, command.userId(),
                 merchantId,
                 tokenFlow ? command.paymentMethodToken().trim()
                         : (method == null ? null : method.getGatewayToken()),
-                totalAmount, currency, command.idempotencyKey(), command.returnUrl());
+                totalAmount, currency, command.idempotencyKey(), command.returnUrl(),
+                connectedAccountId);
         PaymentProviderClient.Authorization auth = client.authorize(authorizationRequest);
 
         if (auth.captured()) {
+            if (hasText(auth.connectedAccountId())
+                    && !auth.connectedAccountId().equals(saved.getConnectedAccountId())) {
+                String savedPaymentId = saved.getPaymentId();
+                saved = inTransaction(() -> {
+                    Payment locked = paymentPersistencePort.lockById(savedPaymentId)
+                            .orElseThrow(() -> new PaymentException(
+                                    PaymentErrorCode.PAYMENT_NOT_FOUND));
+                    locked.recordConnectedAccount(auth.connectedAccountId(), clock.instant());
+                    return paymentPersistencePort.save(locked);
+                });
+            }
             Payment confirmed = confirm(new ConfirmPaymentCommand(
                     saved.getPaymentId(), auth.transactionNo(), totalAmount, currency));
             return new PaymentInitiation(confirmed, null);
@@ -181,13 +213,15 @@ public class PaymentService {
                     auth.declineCode(), auth.declineReason()));
             return new PaymentInitiation(failed, null);
         }
-        if (auth.transactionNo() != null && !auth.transactionNo().isBlank()) {
+        if ((auth.transactionNo() != null && !auth.transactionNo().isBlank())
+                || hasText(auth.connectedAccountId())) {
             String savedPaymentId = saved.getPaymentId();
             saved = inTransaction(() -> {
                 Payment locked = paymentPersistencePort.lockById(savedPaymentId)
                         .orElseThrow(() -> new PaymentException(
                                 PaymentErrorCode.PAYMENT_NOT_FOUND));
                 locked.recordTransactionNo(auth.transactionNo(), clock.instant());
+                locked.recordConnectedAccount(auth.connectedAccountId(), clock.instant());
                 return paymentPersistencePort.save(locked);
             });
         }
@@ -656,6 +690,10 @@ public class PaymentService {
 
     private record PaymentInitiationHandoff(String redirectUrl, String clientSecret) {
         private static final PaymentInitiationHandoff NONE = new PaymentInitiationHandoff(null, null);
+    }
+
+    private static boolean hasText(String value) {
+        return value != null && !value.isBlank();
     }
 
     private static String effectiveOrderId(InitiatePaymentCommand command) {

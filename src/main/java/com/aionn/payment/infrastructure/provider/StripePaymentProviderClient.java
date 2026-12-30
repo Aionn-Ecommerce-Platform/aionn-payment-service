@@ -88,20 +88,19 @@ public class StripePaymentProviderClient implements PaymentProviderClient {
                     .putMetadata("userId", request.userId())
                     .putMetadata(PAYMENT_ID_KEY, request.paymentId());
 
-            if (request.merchantId() != null) {
-                merchantQueryPort.findStripeConnectInfo(request.merchantId())
-                        .filter(info -> info.chargesEnabled())
-                        .ifPresent(info -> {
-                            BigDecimal rate = platformCommissionQueryPort.getPlatformCommissionRate();
-                            long fee = toMinorUnits(
-                                    request.amount().multiply(rate).setScale(2, RoundingMode.HALF_UP),
-                                    request.currency());
-                            params.setApplicationFeeAmount(fee);
-                            params.setTransferData(
-                                    PaymentIntentCreateParams.TransferData.builder()
-                                            .setDestination(info.stripeAccountId())
-                                            .build());
-                        });
+            String connectedAccountId = request.connectedAccountResolved()
+                    ? request.connectedAccountId()
+                    : resolveConnectedAccountId(request.merchantId());
+            if (connectedAccountId != null && !connectedAccountId.isBlank()) {
+                BigDecimal rate = platformCommissionQueryPort.getPlatformCommissionRate();
+                long fee = toMinorUnits(
+                        request.amount().multiply(rate).setScale(2, RoundingMode.HALF_UP),
+                        request.currency());
+                params.setApplicationFeeAmount(fee);
+                params.setTransferData(
+                        PaymentIntentCreateParams.TransferData.builder()
+                                .setDestination(connectedAccountId)
+                                .build());
             }
             if (request.paymentMethodToken() != null && !request.paymentMethodToken().isBlank()) {
                 String token = request.paymentMethodToken();
@@ -144,25 +143,59 @@ public class StripePaymentProviderClient implements PaymentProviderClient {
                     request.orderId(), intent.getId(), status);
 
             return switch (status) {
-                case "succeeded" -> new Authorization(true, intent.getId(), null, null, null, null);
+                case "succeeded" -> new Authorization(true, intent.getId(), null, null, null, null,
+                        connectedAccountId);
                 case "requires_action" -> {
                     String redirectUrl = intent.getNextAction() != null
                             && intent.getNextAction().getRedirectToUrl() != null
                                     ? intent.getNextAction().getRedirectToUrl().getUrl()
                                     : null;
                     yield new Authorization(false, intent.getId(), redirectUrl, null, null,
-                            intent.getClientSecret());
+                            intent.getClientSecret(), connectedAccountId);
                 }
                 case "requires_payment_method" -> new Authorization(false, intent.getId(), null,
-                        "STRIPE_CARD_DECLINED", "Card was declined", null);
+                        "STRIPE_CARD_DECLINED", "Card was declined", null, connectedAccountId);
                 default -> new Authorization(false, intent.getId(), null,
-                        "STRIPE_UNEXPECTED_STATUS", "Unexpected PaymentIntent status: " + status, null);
+                        "STRIPE_UNEXPECTED_STATUS", "Unexpected PaymentIntent status: " + status, null,
+                        connectedAccountId);
             };
         } catch (StripeException ex) {
             log.warn("Stripe authorize failed: {}", ex.getMessage());
             return new Authorization(false, null, null,
                     ex.getCode() == null ? "STRIPE_ERROR" : "STRIPE_" + ex.getCode().toUpperCase(),
                     ex.getMessage());
+        }
+    }
+
+    @Override
+    public String resolveConnectedAccountId(String merchantId) {
+        if (merchantId == null) {
+            return null;
+        }
+        return merchantQueryPort.findStripeConnectInfo(merchantId)
+                .filter(info -> info.chargesEnabled())
+                .map(MerchantQueryPort.StripeConnectInfo::stripeAccountId)
+                .filter(accountId -> accountId != null && !accountId.isBlank())
+                .orElse(null);
+    }
+
+    @Override
+    public String resolveConnectedAccountIdForTransaction(String transactionNo) {
+        if (transactionNo == null || transactionNo.isBlank()) {
+            return null;
+        }
+        try {
+            PaymentIntent intent = PaymentIntent.retrieve(transactionNo,
+                    RequestOptions.builder().setApiKey(properties.apiKey()).build());
+            if (intent.getTransferData() == null) {
+                return null;
+            }
+            String destination = intent.getTransferData().getDestination();
+            return destination == null || destination.isBlank() ? null : destination;
+        } catch (StripeException ex) {
+            log.warn("Stripe payment destination lookup failed for {}: {}", transactionNo, ex.getMessage());
+            throw new PaymentException(PaymentErrorCode.PAYMENT_GATEWAY_ERROR,
+                    "Stripe payment destination lookup failed: " + ex.getMessage());
         }
     }
 
